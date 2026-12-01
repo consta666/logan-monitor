@@ -123,6 +123,130 @@ jobs:
           }
           LOGAN_EOF
           mkdir -p app/src/main/java/com/example/loganmonitor
+          cat > app/src/main/java/com/example/loganmonitor/DialView.kt <<'LOGAN_EOF'
+          package com.example.loganmonitor
+
+          import android.animation.ValueAnimator
+          import android.content.Context
+          import android.graphics.Canvas
+          import android.graphics.Paint
+          import android.graphics.RectF
+          import android.graphics.Typeface
+          import android.view.View
+          import kotlin.math.cos
+          import kotlin.math.min
+          import kotlin.math.roundToInt
+          import kotlin.math.sin
+
+          /** Marcador circular estilo painel de carro (270°, ponteiro animado). */
+          class DialView(ctx: Context) : View(ctx) {
+              var minV = 0.0
+              var maxV = 100.0
+              var majorStep = 10.0
+              var minorPerMajor = 2
+              var redFrom = Double.NaN
+              var redTo = Double.NaN
+              var accent = 0xFFFF5722.toInt()
+              var title = ""
+              var unitText = ""
+              var textScale = 0.30f
+              var labelFor: (Double) -> String = { it.roundToInt().toString() }
+              var centerText = "--"
+                  set(v) { field = v; invalidate() }
+
+              private var shown = 0f
+              private var animator: ValueAnimator? = null
+              private val p = Paint(Paint.ANTI_ALIAS_FLAG)
+              private val tp = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                  textAlign = Paint.Align.CENTER
+                  typeface = Typeface.DEFAULT_BOLD
+              }
+              private val d = ctx.resources.displayMetrics.density
+
+              fun setValue(v: Double) {
+                  val target = v.coerceIn(minV, maxV).toFloat()
+                  animator?.cancel()
+                  animator = ValueAnimator.ofFloat(shown, target).apply {
+                      duration = 350
+                      addUpdateListener { shown = it.animatedValue as Float; invalidate() }
+                      start()
+                  }
+              }
+
+              private fun angle(v: Double) = 135f + 270f * ((v - minV) / (maxV - minV)).toFloat()
+
+              override fun onMeasure(wSpec: Int, hSpec: Int) {
+                  val s = MeasureSpec.getSize(wSpec)
+                  setMeasuredDimension(s, s)
+              }
+
+              override fun onDraw(c: Canvas) {
+                  val cx = width / 2f
+                  val cy = height / 2f
+                  val r = min(cx, cy) - 4 * d
+
+                  // fundo do mostrador
+                  p.style = Paint.Style.FILL; p.color = 0xFF121921.toInt()
+                  c.drawCircle(cx, cy, r, p)
+                  p.style = Paint.Style.STROKE; p.strokeWidth = 3 * d; p.color = 0xFF2A3540.toInt()
+                  c.drawCircle(cx, cy, r, p)
+
+                  // arco e zona vermelha
+                  val rr = r * 0.88f
+                  val rect = RectF(cx - rr, cy - rr, cx + rr, cy + rr)
+                  p.strokeWidth = r * 0.04f
+                  p.color = 0xFF2A3540.toInt()
+                  c.drawArc(rect, 135f, 270f, false, p)
+                  val hasRed = !redFrom.isNaN() && !redTo.isNaN()
+                  if (hasRed) {
+                      p.color = 0xFFE53935.toInt()
+                      val a0 = angle(redFrom)
+                      c.drawArc(rect, a0, angle(redTo) - a0, false, p)
+                  }
+
+                  // marcações e números
+                  val step = majorStep / minorPerMajor
+                  val n = ((maxV - minV) / step).roundToInt()
+                  for (i in 0..n) {
+                      val v = minV + i * step
+                      val major = i % minorPerMajor == 0
+                      val a = Math.toRadians(angle(v).toDouble())
+                      val ca = cos(a).toFloat()
+                      val sa = sin(a).toFloat()
+                      val inner = if (major) r * 0.70f else r * 0.75f
+                      val outer = r * 0.82f
+                      p.strokeWidth = (if (major) 3f else 1.5f) * d
+                      p.color = if (hasRed && v >= redFrom - 1e-6 && v <= redTo + 1e-6) 0xFFE53935.toInt() else 0xFFCFD8DC.toInt()
+                      c.drawLine(cx + ca * inner, cy + sa * inner, cx + ca * outer, cy + sa * outer, p)
+                      if (major) {
+                          tp.color = 0xFFECEFF1.toInt()
+                          tp.textSize = r * 0.11f
+                          c.drawText(labelFor(v), cx + ca * r * 0.55f, cy + sa * r * 0.55f + tp.textSize * 0.35f, tp)
+                      }
+                  }
+
+                  // ponteiro
+                  val a = Math.toRadians(angle(shown.toDouble()).toDouble())
+                  val ca = cos(a).toFloat()
+                  val sa = sin(a).toFloat()
+                  p.color = accent; p.strokeWidth = r * 0.035f; p.strokeCap = Paint.Cap.ROUND
+                  c.drawLine(cx - ca * r * 0.10f, cy - sa * r * 0.10f, cx + ca * r * 0.78f, cy + sa * r * 0.78f, p)
+                  p.style = Paint.Style.FILL
+                  c.drawCircle(cx, cy, r * 0.07f, p)
+                  p.color = 0xFF121921.toInt()
+                  c.drawCircle(cx, cy, r * 0.03f, p)
+
+                  // textos digitais
+                  tp.color = 0xFF78909C.toInt(); tp.textSize = r * 0.10f
+                  c.drawText(title, cx, cy + r * 0.34f, tp)
+                  tp.color = 0xFFFFFFFF.toInt(); tp.textSize = r * textScale
+                  c.drawText(centerText, cx, cy + r * 0.70f, tp)
+                  tp.color = 0xFF78909C.toInt(); tp.textSize = r * 0.10f
+                  c.drawText(unitText, cx, cy + r * 0.88f, tp)
+              }
+          }
+          LOGAN_EOF
+          mkdir -p app/src/main/java/com/example/loganmonitor
           cat > app/src/main/java/com/example/loganmonitor/MainActivity.kt <<'LOGAN_EOF'
           package com.example.loganmonitor
 
@@ -135,11 +259,12 @@ jobs:
           import android.bluetooth.BluetoothSocket
           import android.content.SharedPreferences
           import android.content.pm.PackageManager
-          import android.graphics.Color
+          import android.graphics.drawable.GradientDrawable
           import android.os.Build
           import android.os.Bundle
           import android.text.InputType
           import android.view.Gravity
+          import android.view.ViewGroup
           import android.view.WindowManager
           import android.widget.Button
           import android.widget.EditText
@@ -150,36 +275,44 @@ jobs:
           import java.util.Locale
           import java.util.UUID
           import kotlin.math.abs
+          import kotlin.math.roundToInt
 
           class MainActivity : Activity() {
 
               // ====== AJUSTES DO LOGAN 1.0 16V 2011 (confira/edite) ======
-              private val tankCapacityL = 50.0                 // tanque do Logan
-              private val displacementL = 0.999                // 1.0 16v
-              private var volumetricEff = 0.80                 // eficiência volumétrica (estimativa)
-              private val gearRatios = doubleArrayOf(3.727, 2.048, 1.321, 0.971, 0.756) // relações aproximadas
-              private val finalDrive = 4.2                     // diferencial (aproximado)
-              private val tireCircM = 1.887                    // pneu 175/70 R14. Outro pneu? Ajuste aqui.
+              private val tankCapacityL = 50.0
+              private val displacementL = 0.999
+              private var volumetricEff = 0.80
+              private val gearRatios = doubleArrayOf(3.727, 2.048, 1.321, 0.971, 0.756)
+              private val finalDrive = 4.2
+              private val tireCircM = 1.887                    // pneu 175/70 R14
               // ===========================================================
 
               private val spp: UUID = UUID.fromString("00001101-0000-1000-8000-00805F9B34FB")
               private val br = Locale("pt", "BR")
+              private val WRAP = ViewGroup.LayoutParams.WRAP_CONTENT
+              private val MATCH = ViewGroup.LayoutParams.MATCH_PARENT
 
               private lateinit var prefs: SharedPreferences
               private lateinit var tvStatus: TextView
-              private lateinit var tvSpeed: TextView
               private lateinit var tvGear: TextView
-              private lateinit var tvTank: TextView
               private lateinit var tvInst: TextView
               private lateinit var tvTrip: TextView
               private lateinit var tvDebug: TextView
+              private lateinit var dialSpeed: DialView
+              private lateinit var dialRpm: DialView
+              private lateinit var dialFuel: DialView
               private lateinit var btnFuel: Button
+              private lateinit var btnUnit: Button
 
               @Volatile private var running = false
-              @Volatile private var usedL = 0.0     // litros gastos neste abastecimento
-              @Volatile private var tripKm = 0.0    // km rodados neste abastecimento
-              @Volatile private var scale = 1.0     // fator de calibração
+              @Volatile private var usedL = 0.0
+              @Volatile private var tripKm = 0.0
+              @Volatile private var scale = 1.0
               @Volatile private var ethanol = false
+              @Volatile private var fuelLiters = true      // true = mostra litros, false = porcentagem
+              @Volatile private var lastGp = Double.NaN    // nível do tanque em % (para o marcador)
+              @Volatile private var lastEst = false
               private var socket: BluetoothSocket? = null
 
               override fun onCreate(savedInstanceState: Bundle?) {
@@ -190,235 +323,103 @@ jobs:
                   tripKm = prefs.getFloat("tripKm", 0f).toDouble()
                   scale = prefs.getFloat("scale", 1f).toDouble()
                   ethanol = prefs.getBoolean("ethanol", false)
+                  fuelLiters = prefs.getBoolean("fuelLiters", true)
                   buildUi()
               }
 
-              private fun label(t: String) = TextView(this).apply {
-                  text = t; setTextColor(0xFF9E9E9E.toInt()); textSize = 13f
-                  setPadding(0, 28, 0, 0)
+              private fun dp(x: Int) = (x * resources.displayMetrics.density).toInt()
+
+              private fun lp(w: Int, h: Int, weight: Float = 0f, m: Int = 4) =
+                  LinearLayout.LayoutParams(w, h, weight).apply { setMargins(dp(m), dp(m), dp(m), dp(m)) }
+
+              private fun card(title: String, v: TextView): LinearLayout {
+                  val l = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      setPadding(dp(14), dp(10), dp(14), dp(10))
+                      background = GradientDrawable().apply {
+                          setColor(0xFF121921.toInt()); cornerRadius = dp(16).toFloat(); setStroke(dp(1), 0xFF2A3540.toInt())
+                      }
+                  }
+                  l.addView(TextView(this).apply { text = title; setTextColor(0xFF78909C.toInt()); textSize = 12f })
+                  l.addView(v)
+                  return l
               }
 
-              private fun value(size: Float) = TextView(this).apply {
-                  text = "--"; setTextColor(Color.WHITE); textSize = size
+              private fun valueText(size: Float) = TextView(this).apply {
+                  text = "--"; setTextColor(0xFFFFFFFF.toInt()); textSize = size
+                  typeface = android.graphics.Typeface.DEFAULT_BOLD
               }
 
               private fun buildUi() {
                   val root = LinearLayout(this).apply {
                       orientation = LinearLayout.VERTICAL
-                      setPadding(40, 60, 40, 40)
-                      setBackgroundColor(0xFF121212.toInt())
+                      setPadding(dp(10), dp(36), dp(10), dp(16))
+                      setBackgroundColor(0xFF0B0F14.toInt())
                   }
-                  tvStatus = TextView(this).apply { text = "Desconectado"; setTextColor(0xFFFFB300.toInt()); textSize = 15f }
-                  tvSpeed = value(64f); tvGear = value(40f); tvTank = value(28f)
-                  tvInst = value(28f); tvTrip = value(20f)
-                  tvDebug = TextView(this).apply { setTextColor(0xFF616161.toInt()); textSize = 11f; setPadding(0, 30, 0, 0) }
+                  tvStatus = TextView(this).apply {
+                      text = "Desconectado"; setTextColor(0xFFFFB300.toInt()); textSize = 14f; gravity = Gravity.CENTER
+                  }
 
-                  val btnConnect = Button(this).apply { text = "Conectar ao scanner"; setOnClickListener { pickDevice() } }
+                  dialSpeed = DialView(this).apply {
+                      maxV = 180.0; majorStep = 20.0; minorPerMajor = 2
+                      accent = 0xFF00B0FF.toInt(); title = "VELOCIDADE"; unitText = "km/h"
+                  }
+                  dialRpm = DialView(this).apply {
+                      maxV = 7000.0; majorStep = 1000.0; minorPerMajor = 2
+                      redFrom = 6000.0; redTo = 7000.0
+                      accent = 0xFFFF5722.toInt(); title = "RPM x1000"; unitText = "rpm"; textScale = 0.24f
+                      labelFor = { (it / 1000.0).roundToInt().toString() }
+                  }
+                  dialFuel = DialView(this).apply {
+                      maxV = 100.0; majorStep = 25.0; minorPerMajor = 5
+                      redFrom = 0.0; redTo = 12.0
+                      accent = 0xFF69F0AE.toInt(); title = "COMBUSTÍVEL"; unitText = "toque p/ alternar"; textScale = 0.24f
+                      labelFor = { v ->
+                          when {
+                              v <= 0.0 -> "E"
+                              v >= 100.0 -> "F"
+                              fuelLiters -> String.format(br, "%.0f", v * tankCapacityL / 100.0)
+                              else -> String.format(br, "%.0f", v)
+                          }
+                      }
+                      setOnClickListener { toggleUnit() }
+                  }
+
+                  tvGear = valueText(44f).apply { gravity = Gravity.CENTER }
+                  tvInst = valueText(24f)
+                  tvTrip = TextView(this).apply { setTextColor(0xFFFFFFFF.toInt()); textSize = 17f }
+                  tvDebug = TextView(this).apply { setTextColor(0xFF546E7A.toInt()); textSize = 11f; gravity = Gravity.CENTER }
+
                   btnFuel = Button(this).apply { setOnClickListener { toggleFuel() } }
-                  val btnRefuel = Button(this).apply { text = "Abasteci (tanque cheio)"; setOnClickListener { refuelDialog() } }
-                  updateFuelButton()
+                  btnUnit = Button(this).apply { setOnClickListener { toggleUnit() } }
+                  val btnConnect = Button(this).apply { text = "Conectar"; setOnClickListener { pickDevice() } }
+                  val btnRefuel = Button(this).apply { text = "Tanque cheio"; setOnClickListener { refuelDialog() } }
+                  updateButtons()
 
                   root.addView(tvStatus)
-                  root.addView(label("VELOCIDADE (km/h)")); root.addView(tvSpeed)
-                  root.addView(label("MARCHA (estimada)")); root.addView(tvGear)
-                  root.addView(label("COMBUSTÍVEL NO TANQUE")); root.addView(tvTank)
-                  root.addView(label("CONSUMO ATUAL")); root.addView(tvInst)
-                  root.addView(label("DESTE ABASTECIMENTO")); root.addView(tvTrip)
+                  root.addView(dialSpeed, lp(MATCH, WRAP, 0f, 16))
+
+                  val row2 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+                  row2.addView(dialRpm, lp(0, WRAP, 1f))
+                  row2.addView(dialFuel, lp(0, WRAP, 1f))
+                  root.addView(row2)
+
+                  val row3 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+                  row3.addView(card("MARCHA", tvGear), lp(0, WRAP, 1f))
+                  row3.addView(card("CONSUMO ATUAL", tvInst), lp(0, WRAP, 1f))
+                  root.addView(row3)
+                  root.addView(card("DESTE ABASTECIMENTO", tvTrip), lp(MATCH, WRAP))
+
+                  val row4 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+                  row4.addView(btnConnect, lp(0, WRAP, 1f)); row4.addView(btnRefuel, lp(0, WRAP, 1f))
+                  val row5 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+                  row5.addView(btnFuel, lp(0, WRAP, 1f)); row5.addView(btnUnit, lp(0, WRAP, 1f))
+                  root.addView(row4); root.addView(row5)
                   root.addView(tvDebug)
-                  val row = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; gravity = Gravity.BOTTOM; setPadding(0, 30, 0, 0) }
-                  row.addView(btnConnect); row.addView(btnFuel); row.addView(btnRefuel)
-                  root.addView(row)
-                  setContentView(ScrollView(this).apply { setBackgroundColor(0xFF121212.toInt()); addView(root) })
+
+                  setContentView(ScrollView(this).apply { setBackgroundColor(0xFF0B0F14.toInt()); addView(root) })
                   showTrip()
+                  refreshFuel()
               }
 
-              private fun updateFuelButton() { btnFuel.text = "Combustível: " + if (ethanol) "Etanol" else "Gasolina (E27)" }
-
-              private fun toggleFuel() {
-                  ethanol = !ethanol
-                  prefs.edit().putBoolean("ethanol", ethanol).apply()
-                  updateFuelButton()
-              }
-
-              private fun refuelDialog() {
-                  val et = EditText(this).apply {
-                      inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL
-                      hint = "Litros colocados na bomba (opcional)"
-                  }
-                  AlertDialog.Builder(this)
-                      .setTitle("Tanque cheio")
-                      .setMessage("Informe os litros da bomba para calibrar o cálculo (vale se o abastecimento anterior também foi até encher).")
-                      .setView(et)
-                      .setPositiveButton("OK") { _, _ ->
-                          val l = et.text.toString().replace(',', '.').toDoubleOrNull()
-                          if (l != null && usedL > 1.0) scale = (scale * l / usedL).coerceIn(0.5, 2.0)
-                          usedL = 0.0; tripKm = 0.0
-                          save(); showTrip()
-                      }
-                      .setNegativeButton("Cancelar", null)
-                      .show()
-              }
-
-              private fun save() {
-                  prefs.edit().putFloat("usedL", usedL.toFloat()).putFloat("tripKm", tripKm.toFloat())
-                      .putFloat("scale", scale.toFloat()).apply()
-              }
-
-              private fun hasPerm() = Build.VERSION.SDK_INT < 31 ||
-                      checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED
-
-              @SuppressLint("MissingPermission")
-              private fun pickDevice() {
-                  if (!hasPerm()) {
-                      requestPermissions(arrayOf(Manifest.permission.BLUETOOTH_CONNECT), 1)
-                      return
-                  }
-                  val adapter = (getSystemService(BLUETOOTH_SERVICE) as BluetoothManager).adapter
-                  if (adapter == null || !adapter.isEnabled) { toast("Ligue o Bluetooth"); return }
-                  val devices = adapter.bondedDevices.toList()
-                  if (devices.isEmpty()) {
-                      toast("Pareie o ELM327 nas configurações do Bluetooth (PIN 1234 ou 0000)")
-                      return
-                  }
-                  AlertDialog.Builder(this).setTitle("Escolha o scanner")
-                      .setItems(devices.map { "${it.name} (${it.address})" }.toTypedArray()) { _, i -> connect(devices[i]) }
-                      .show()
-              }
-
-              @SuppressLint("MissingPermission")
-              private fun connect(dev: BluetoothDevice) {
-                  running = false
-                  setStatus("Conectando...")
-                  Thread {
-                      try {
-                          (getSystemService(BLUETOOTH_SERVICE) as BluetoothManager).adapter.cancelDiscovery()
-                          socket?.close()
-                          val s = try {
-                              dev.createRfcommSocketToServiceRecord(spp).also { it.connect() }
-                          } catch (e: Exception) {
-                              @Suppress("DiscouragedPrivateApi")
-                              val m = dev.javaClass.getMethod("createRfcommSocket", Int::class.javaPrimitiveType)
-                              (m.invoke(dev, 1) as BluetoothSocket).also { it.connect() }
-                          }
-                          socket = s
-                          running = true
-                          loop(Elm327(s))
-                      } catch (e: Exception) {
-                          setStatus("Erro: ${e.message ?: "falha na conexão"}")
-                      } finally {
-                          running = false
-                          try { socket?.close() } catch (_: Exception) {}
-                      }
-                  }.start()
-              }
-
-              private fun loop(elm: Elm327) {
-                  elm.send("ATZ", 3000)
-                  listOf("ATE0", "ATL0", "ATS0", "ATH0", "ATSP0").forEach { elm.send(it) }
-                  setStatus("Procurando protocolo da ECU (ignição ligada)...")
-                  elm.query("0100", 4, 12000)
-                  setStatus("Conectado")
-
-                  var mafOk: Boolean? = null
-                  var fuelFails = 0
-                  var fuelPct: Double? = null
-                  var last = System.currentTimeMillis()
-                  var n = 0
-
-                  while (running) {
-                      val speed = elm.query("010D", 1)?.get(0)?.toDouble()
-                      val rpm = elm.query("010C", 2)?.let { (it[0] * 256 + it[1]) / 4.0 }
-
-                      // Vazão de ar (g/s): MAF se existir; senão estimativa por MAP + temperatura + RPM
-                      var air = 0.0
-                      var src = "—"
-                      if (rpm != null && rpm > 0) {
-                          if (mafOk == null) mafOk = elm.query("0110", 2) != null
-                          if (mafOk == true) {
-                              elm.query("0110", 2)?.let { air = (it[0] * 256 + it[1]) / 100.0; src = "MAF" }
-                          } else {
-                              val map = elm.query("010B", 1)?.get(0)
-                              val iat = elm.query("010F", 1)?.get(0)
-                              if (map != null && iat != null) {
-                                  val tK = iat - 40 + 273.15
-                                  air = volumetricEff * map * 1000.0 * (displacementL / 1000.0) * 28.97 / (8.314 * tK) * rpm / 120.0
-                                  src = "MAP"
-                              }
-                          }
-                      }
-                      val afr = if (ethanol) 9.0 else 13.4
-                      val density = if (ethanol) 795.0 else 750.0 // g/L
-                      val lh = air / afr / density * 3600.0 * scale
-
-                      val now = System.currentTimeMillis()
-                      val dtH = (now - last) / 3_600_000.0
-                      last = now
-                      if (dtH in 0.0..0.01) {
-                          usedL += lh * dtH
-                          if (speed != null) tripKm += speed * dtH
-                      }
-
-                      if (n % 10 == 0 && fuelFails < 3) {
-                          fuelPct = elm.query("012F", 1)?.let { it[0] * 100.0 / 255.0 }
-                          if (fuelPct == null) fuelFails++ else fuelFails = 0
-                      }
-
-                      // Marcha pela relação RPM / velocidade
-                      var gear = "–"
-                      var ratio = 0.0
-                      if (speed != null && rpm != null && speed >= 6 && rpm > 700) {
-                          ratio = rpm / speed
-                          var best = -1; var err = 1.0
-                          for (g in gearRatios.indices) {
-                              val ref = gearRatios[g] * finalDrive * 1000.0 / (60.0 * tireCircM)
-                              val e = abs(ratio - ref) / ref
-                              if (e < err) { err = e; best = g }
-                          }
-                          gear = if (best >= 0 && err < 0.12) "${best + 1}ª" else "? (embreagem?)"
-                      }
-
-                      val pct = fuelPct
-                      val tankTxt = when {
-                          pct != null -> String.format(br, "%.1f L (%.0f%%)", pct * tankCapacityL / 100.0, pct)
-                          else -> String.format(br, "≈ %.1f L (estimado)", (tankCapacityL - usedL).coerceAtLeast(0.0))
-                      }
-                      val instTxt = when {
-                          rpm == null || rpm <= 0 -> "motor desligado"
-                          speed != null && speed >= 5 && lh > 0.05 -> String.format(br, "%.1f km/L", speed / lh)
-                          else -> String.format(br, "%.1f L/h", lh)
-                      }
-                      runOnUiThread {
-                          tvSpeed.text = speed?.let { String.format(br, "%.0f", it) } ?: "--"
-                          tvGear.text = gear
-                          tvTank.text = tankTxt
-                          tvInst.text = instTxt
-                          showTrip()
-                          tvDebug.text = String.format(br, "rpm=%.0f rpm/kmh=%.1f ar=%s nível PID=%s",
-                              rpm ?: 0.0, ratio, src, if (fuelFails >= 3) "não suportado" else "ok")
-                      }
-                      if (n % 10 == 0) save()
-                      n++
-                  }
-              }
-
-              private fun showTrip() {
-                  val kmL = if (usedL > 0.05) tripKm / usedL else 0.0
-                  tvTrip.text = String.format(br, "%.2f L gastos\n%.1f km rodados\nMédia: %.1f km/L", usedL, tripKm, kmL)
-              }
-
-              private fun setStatus(s: String) = runOnUiThread { tvStatus.text = s }
-              private fun toast(s: String) = Toast.makeText(this, s, Toast.LENGTH_LONG).show()
-
-              override fun onPause() { super.onPause(); save() }
-              override fun onDestroy() {
-                  running = false
-                  try { socket?.close() } catch (_: Exception) {}
-                  super.onDestroy()
-              }
-          }
-          LOGAN_EOF
-      - run: gradle assembleDebug
-      - uses: actions/upload-artifact@v4
-        with:
-          name: LoganMonitor-APK
-          path: app/build/outputs/apk/debug/app-debug.apk
+    
