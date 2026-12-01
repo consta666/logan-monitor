@@ -1,0 +1,409 @@
+name: Build APK
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.7
+      - name: Criar arquivos do projeto
+        run: |
+          cat > settings.gradle.kts <<'LOGAN_EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          rootProject.name = "LoganMonitor"
+          include(":app")
+          LOGAN_EOF
+          cat > build.gradle.kts <<'LOGAN_EOF'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          LOGAN_EOF
+          cat > gradle.properties <<'LOGAN_EOF'
+          org.gradle.jvmargs=-Xmx2048m
+          android.nonTransitiveRClass=true
+          LOGAN_EOF
+          mkdir -p app
+          cat > app/build.gradle.kts <<'LOGAN_EOF'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+
+          android {
+              namespace = "com.example.loganmonitor"
+              compileSdk = 34
+              defaultConfig {
+                  applicationId = "com.example.loganmonitor"
+                  minSdk = 24
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "1.0"
+              }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions { jvmTarget = "17" }
+          }
+          LOGAN_EOF
+          mkdir -p app/src/main
+          cat > app/src/main/AndroidManifest.xml <<'LOGAN_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+              <uses-permission android:name="android.permission.BLUETOOTH" android:maxSdkVersion="30" />
+              <uses-permission android:name="android.permission.BLUETOOTH_ADMIN" android:maxSdkVersion="30" />
+              <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
+
+              <application
+                  android:label="Logan Monitor"
+                  android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true"
+                      android:screenOrientation="portrait">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          LOGAN_EOF
+          mkdir -p app/src/main/java/com/example/loganmonitor
+          cat > app/src/main/java/com/example/loganmonitor/Elm327.kt <<'LOGAN_EOF'
+          package com.example.loganmonitor
+
+          import android.bluetooth.BluetoothSocket
+
+          /** Comunicação básica com o ELM327 (Bluetooth clássico / SPP). */
+          class Elm327(socket: BluetoothSocket) {
+              private val input = socket.inputStream
+              private val output = socket.outputStream
+
+              fun send(cmd: String, timeoutMs: Long = 3000): String {
+                  while (input.available() > 0) input.read()
+                  output.write((cmd + "\r").toByteArray())
+                  output.flush()
+                  val sb = StringBuilder()
+                  val end = System.currentTimeMillis() + timeoutMs
+                  while (System.currentTimeMillis() < end) {
+                      if (input.available() > 0) {
+                          val c = input.read().toChar()
+                          if (c == '>') break
+                          sb.append(c)
+                      } else Thread.sleep(5)
+                  }
+                  return sb.toString().replace("\r", " ").replace("\n", " ").trim()
+              }
+
+              /** Consulta um PID do modo 01 (ex.: "010D") e devolve os [nBytes] bytes de dados, ou null. */
+              fun query(pid: String, nBytes: Int, timeoutMs: Long = 3000): IntArray? {
+                  val r = send(pid, timeoutMs).replace(" ", "").uppercase()
+                  val i = r.indexOf("41" + pid.substring(2))
+                  if (i < 0) return null
+                  val hex = r.substring(i + 4)
+                  if (hex.length < nBytes * 2) return null
+                  return try {
+                      IntArray(nBytes) { hex.substring(it * 2, it * 2 + 2).toInt(16) }
+                  } catch (e: NumberFormatException) {
+                      null
+                  }
+              }
+          }
+          LOGAN_EOF
+          mkdir -p app/src/main/java/com/example/loganmonitor
+          cat > app/src/main/java/com/example/loganmonitor/MainActivity.kt <<'LOGAN_EOF'
+          package com.example.loganmonitor
+
+          import android.Manifest
+          import android.annotation.SuppressLint
+          import android.app.Activity
+          import android.app.AlertDialog
+          import android.bluetooth.BluetoothDevice
+          import android.bluetooth.BluetoothManager
+          import android.bluetooth.BluetoothSocket
+          import android.content.SharedPreferences
+          import android.content.pm.PackageManager
+          import android.graphics.Color
+          import android.os.Build
+          import android.os.Bundle
+          import android.text.InputType
+          import android.view.Gravity
+          import android.view.WindowManager
+          import android.widget.Button
+          import android.widget.EditText
+          import android.widget.LinearLayout
+          import android.widget.ScrollView
+          import android.widget.TextView
+          import android.widget.Toast
+          import java.util.Locale
+          import java.util.UUID
+          import kotlin.math.abs
+
+          class MainActivity : Activity() {
+
+              // ====== AJUSTES DO LOGAN 1.0 16V 2011 (confira/edite) ======
+              private val tankCapacityL = 50.0                 // tanque do Logan
+              private val displacementL = 0.999                // 1.0 16v
+              private var volumetricEff = 0.80                 // eficiência volumétrica (estimativa)
+              private val gearRatios = doubleArrayOf(3.727, 2.048, 1.321, 0.971, 0.756) // relações aproximadas
+              private val finalDrive = 4.2                     // diferencial (aproximado)
+              private val tireCircM = 1.887                    // pneu 175/70 R14. Outro pneu? Ajuste aqui.
+              // ===========================================================
+
+              private val spp: UUID = UUID.fromString("00001101-0000-1000-8000-00805F9B34FB")
+              private val br = Locale("pt", "BR")
+
+              private lateinit var prefs: SharedPreferences
+              private lateinit var tvStatus: TextView
+              private lateinit var tvSpeed: TextView
+              private lateinit var tvGear: TextView
+              private lateinit var tvTank: TextView
+              private lateinit var tvInst: TextView
+              private lateinit var tvTrip: TextView
+              private lateinit var tvDebug: TextView
+              private lateinit var btnFuel: Button
+
+              @Volatile private var running = false
+              @Volatile private var usedL = 0.0     // litros gastos neste abastecimento
+              @Volatile private var tripKm = 0.0    // km rodados neste abastecimento
+              @Volatile private var scale = 1.0     // fator de calibração
+              @Volatile private var ethanol = false
+              private var socket: BluetoothSocket? = null
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                  prefs = getSharedPreferences("logan", MODE_PRIVATE)
+                  usedL = prefs.getFloat("usedL", 0f).toDouble()
+                  tripKm = prefs.getFloat("tripKm", 0f).toDouble()
+                  scale = prefs.getFloat("scale", 1f).toDouble()
+                  ethanol = prefs.getBoolean("ethanol", false)
+                  buildUi()
+              }
+
+              private fun label(t: String) = TextView(this).apply {
+                  text = t; setTextColor(0xFF9E9E9E.toInt()); textSize = 13f
+                  setPadding(0, 28, 0, 0)
+              }
+
+              private fun value(size: Float) = TextView(this).apply {
+                  text = "--"; setTextColor(Color.WHITE); textSize = size
+              }
+
+              private fun buildUi() {
+                  val root = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      setPadding(40, 60, 40, 40)
+                      setBackgroundColor(0xFF121212.toInt())
+                  }
+                  tvStatus = TextView(this).apply { text = "Desconectado"; setTextColor(0xFFFFB300.toInt()); textSize = 15f }
+                  tvSpeed = value(64f); tvGear = value(40f); tvTank = value(28f)
+                  tvInst = value(28f); tvTrip = value(20f)
+                  tvDebug = TextView(this).apply { setTextColor(0xFF616161.toInt()); textSize = 11f; setPadding(0, 30, 0, 0) }
+
+                  val btnConnect = Button(this).apply { text = "Conectar ao scanner"; setOnClickListener { pickDevice() } }
+                  btnFuel = Button(this).apply { setOnClickListener { toggleFuel() } }
+                  val btnRefuel = Button(this).apply { text = "Abasteci (tanque cheio)"; setOnClickListener { refuelDialog() } }
+                  updateFuelButton()
+
+                  root.addView(tvStatus)
+                  root.addView(label("VELOCIDADE (km/h)")); root.addView(tvSpeed)
+                  root.addView(label("MARCHA (estimada)")); root.addView(tvGear)
+                  root.addView(label("COMBUSTÍVEL NO TANQUE")); root.addView(tvTank)
+                  root.addView(label("CONSUMO ATUAL")); root.addView(tvInst)
+                  root.addView(label("DESTE ABASTECIMENTO")); root.addView(tvTrip)
+                  root.addView(tvDebug)
+                  val row = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; gravity = Gravity.BOTTOM; setPadding(0, 30, 0, 0) }
+                  row.addView(btnConnect); row.addView(btnFuel); row.addView(btnRefuel)
+                  root.addView(row)
+                  setContentView(ScrollView(this).apply { setBackgroundColor(0xFF121212.toInt()); addView(root) })
+                  showTrip()
+              }
+
+              private fun updateFuelButton() { btnFuel.text = "Combustível: " + if (ethanol) "Etanol" else "Gasolina (E27)" }
+
+              private fun toggleFuel() {
+                  ethanol = !ethanol
+                  prefs.edit().putBoolean("ethanol", ethanol).apply()
+                  updateFuelButton()
+              }
+
+              private fun refuelDialog() {
+                  val et = EditText(this).apply {
+                      inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL
+                      hint = "Litros colocados na bomba (opcional)"
+                  }
+                  AlertDialog.Builder(this)
+                      .setTitle("Tanque cheio")
+                      .setMessage("Informe os litros da bomba para calibrar o cálculo (vale se o abastecimento anterior também foi até encher).")
+                      .setView(et)
+                      .setPositiveButton("OK") { _, _ ->
+                          val l = et.text.toString().replace(',', '.').toDoubleOrNull()
+                          if (l != null && usedL > 1.0) scale = (scale * l / usedL).coerceIn(0.5, 2.0)
+                          usedL = 0.0; tripKm = 0.0
+                          save(); showTrip()
+                      }
+                      .setNegativeButton("Cancelar", null)
+                      .show()
+              }
+
+              private fun save() {
+                  prefs.edit().putFloat("usedL", usedL.toFloat()).putFloat("tripKm", tripKm.toFloat())
+                      .putFloat("scale", scale.toFloat()).apply()
+              }
+
+              private fun hasPerm() = Build.VERSION.SDK_INT < 31 ||
+                      checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED
+
+              @SuppressLint("MissingPermission")
+              private fun pickDevice() {
+                  if (!hasPerm()) {
+                      requestPermissions(arrayOf(Manifest.permission.BLUETOOTH_CONNECT), 1)
+                      return
+                  }
+                  val adapter = (getSystemService(BLUETOOTH_SERVICE) as BluetoothManager).adapter
+                  if (adapter == null || !adapter.isEnabled) { toast("Ligue o Bluetooth"); return }
+                  val devices = adapter.bondedDevices.toList()
+                  if (devices.isEmpty()) {
+                      toast("Pareie o ELM327 nas configurações do Bluetooth (PIN 1234 ou 0000)")
+                      return
+                  }
+                  AlertDialog.Builder(this).setTitle("Escolha o scanner")
+                      .setItems(devices.map { "${it.name} (${it.address})" }.toTypedArray()) { _, i -> connect(devices[i]) }
+                      .show()
+              }
+
+              @SuppressLint("MissingPermission")
+              private fun connect(dev: BluetoothDevice) {
+                  running = false
+                  setStatus("Conectando...")
+                  Thread {
+                      try {
+                          (getSystemService(BLUETOOTH_SERVICE) as BluetoothManager).adapter.cancelDiscovery()
+                          socket?.close()
+                          val s = try {
+                              dev.createRfcommSocketToServiceRecord(spp).also { it.connect() }
+                          } catch (e: Exception) {
+                              @Suppress("DiscouragedPrivateApi")
+                              val m = dev.javaClass.getMethod("createRfcommSocket", Int::class.javaPrimitiveType)
+                              (m.invoke(dev, 1) as BluetoothSocket).also { it.connect() }
+                          }
+                          socket = s
+                          running = true
+                          loop(Elm327(s))
+                      } catch (e: Exception) {
+                          setStatus("Erro: ${e.message ?: "falha na conexão"}")
+                      } finally {
+                          running = false
+                          try { socket?.close() } catch (_: Exception) {}
+                      }
+                  }.start()
+              }
+
+              private fun loop(elm: Elm327) {
+                  elm.send("ATZ", 3000)
+                  listOf("ATE0", "ATL0", "ATS0", "ATH0", "ATSP0").forEach { elm.send(it) }
+                  setStatus("Procurando protocolo da ECU (ignição ligada)...")
+                  elm.query("0100", 4, 12000)
+                  setStatus("Conectado")
+
+                  var mafOk: Boolean? = null
+                  var fuelFails = 0
+                  var fuelPct: Double? = null
+                  var last = System.currentTimeMillis()
+                  var n = 0
+
+                  while (running) {
+                      val speed = elm.query("010D", 1)?.get(0)?.toDouble()
+                      val rpm = elm.query("010C", 2)?.let { (it[0] * 256 + it[1]) / 4.0 }
+
+                      // Vazão de ar (g/s): MAF se existir; senão estimativa por MAP + temperatura + RPM
+                      var air = 0.0
+                      var src = "—"
+                      if (rpm != null && rpm > 0) {
+                          if (mafOk == null) mafOk = elm.query("0110", 2) != null
+                          if (mafOk == true) {
+                              elm.query("0110", 2)?.let { air = (it[0] * 256 + it[1]) / 100.0; src = "MAF" }
+                          } else {
+                              val map = elm.query("010B", 1)?.get(0)
+                              val iat = elm.query("010F", 1)?.get(0)
+                              if (map != null && iat != null) {
+                                  val tK = iat - 40 + 273.15
+                                  air = volumetricEff * map * 1000.0 * (displacementL / 1000.0) * 28.97 / (8.314 * tK) * rpm / 120.0
+                                  src = "MAP"
+                              }
+                          }
+                      }
+                      val afr = if (ethanol) 9.0 else 13.4
+                      val density = if (ethanol) 795.0 else 750.0 // g/L
+                      val lh = air / afr / density * 3600.0 * scale
+
+                      val now = System.currentTimeMillis()
+                      val dtH = (now - last) / 3_600_000.0
+                      last = now
+                      if (dtH in 0.0..0.01) {
+                          usedL += lh * dtH
+                          if (speed != null) tripKm += speed * dtH
+                      }
+
+                      if (n % 10 == 0 && fuelFails < 3) {
+                          fuelPct = elm.query("012F", 1)?.let { it[0] * 100.0 / 255.0 }
+                          if (fuelPct == null) fuelFails++ else fuelFails = 0
+                      }
+
+                      // Marcha pela relação RPM / velocidade
+                      var gear = "–"
+                      var ratio = 0.0
+                      if (speed != null && rpm != null && speed >= 6 && rpm > 700) {
+                          ratio = rpm / speed
+                          var best = -1; var err = 1.0
+                          for (g in gearRatios.indices) {
+                              val ref = gearRatios[g] * finalDrive * 1000.0 / (60.0 * tireCircM)
+                              val e = abs(ratio - ref) / ref
+                              if (e < err) { err = e; best = g }
+                          }
+                          gear = if (best >= 0 && err < 0.12) "${best + 1}ª" else "? (embreagem?)"
+                      }
+
+                      val pct = fuelPct
+                      val tankTxt = when {
+                          pct != null -> String.format(br, "%.1f L (%.0f%%)", pct * tankCapacityL / 100.0, pct)
+                          else -> String.format(br, "≈ %.1f L (estimado)", (tankCapacityL - usedL).coerceAtLeast(0.0))
+                      }
+                      val instTxt = when {
+                          rpm == null || rpm <= 0 -> "motor desligado"
+                          speed != null && speed >= 5 && lh > 0.05 -> String.format(br, "%.1f km/L", speed / lh)
+                          else -> String.format(br, "%.1f L/h", lh)
+                      }
+                      runOnUiThread {
+                          tvSpeed.text = speed?.let { String.format(br, "%.0f", it) } ?: "--"
+                          tvGear.text = gear
+                          tvTank.text = tankTxt
+                          tvInst.text = instTxt
+                          showTrip()
+                          tvDebug.text = String.format(br, "rpm=%.0f rpm/kmh=%.1f ar=%s nível PID=%s",
+                              rpm ?: 0.0, ratio, src, if (fuelFails >= 3) "não suportado" else "ok")
+                      }
+                      if (n % 10 == 0) save()
+                      n++
+                  }
+              }
+
+              private fun showTrip() {
+                  val kmL = if (usedL > 0.05) tripKm / usedL else 0.0
+                  tvTrip.text = String.format(br, "%.2f L gastos\n%.1f km rodados\nMédia: %.1f km/L", usedL, tripKm, kmL)
+              }
+
+              private fun setStatus(s: Stri
