@@ -406,4 +406,19 @@ jobs:
                   tvTrip.text = String.format(br, "%.2f L gastos\n%.1f km rodados\nMédia: %.1f km/L", usedL, tripKm, kmL)
               }
 
-              private fun setStatus(s: Stri
+              private fun setStatus(s: String) = runOnUiThread { tvStatus.text = s }
+              private fun toast(s: String) = Toast.makeText(this, s, Toast.LENGTH_LONG).show()
+
+              override fun onPause() { super.onPause(); save() }
+              override fun onDestroy() {
+                  running = false
+                  try { socket?.close() } catch (_: Exception) {}
+                  super.onDestroy()
+              }
+          }
+          LOGAN_EOF
+      - run: gradle assembleDebug
+      - uses: actions/upload-artifact@v4
+        with:
+          name: LoganMonitor-APK
+          path: app/build/outputs/apk/debug/app-debug.apk
