@@ -261,6 +261,8 @@ jobs:
           import android.content.SharedPreferences
           import android.content.pm.PackageManager
           import android.graphics.drawable.GradientDrawable
+          import android.media.AudioManager
+          import android.media.ToneGenerator
           import android.os.Build
           import android.os.Bundle
           import android.text.InputType
@@ -287,7 +289,8 @@ jobs:
               private var volumetricEff = 0.80
               private val gearRatios = doubleArrayOf(3.727, 2.048, 1.321, 0.971, 0.756)
               private val finalDrive = 4.2
-              private val tireCircM = 1.887                    // pneu 175/70 R14
+              private val tireCircM = 1.931                    // pneu 185/70 R14
+              private val lowFuelL = 8.0                       // alerta de combustível baixo (litros)
               // ===========================================================
 
               private val spp: UUID = UUID.fromString("00001101-0000-1000-8000-00805F9B34FB")
@@ -303,6 +306,9 @@ jobs:
               private lateinit var tvDebug: TextView
               private lateinit var tvTemp: TextView
               private lateinit var tvBatt: TextView
+              private lateinit var tvRange: TextView
+              private lateinit var tvAlert: TextView
+              private val tone by lazy { ToneGenerator(AudioManager.STREAM_ALARM, 80) }
               private lateinit var dialSpeed: DialView
               private lateinit var dialRpm: DialView
               private lateinit var dialFuel: DialView
@@ -397,6 +403,8 @@ jobs:
                   tvInst = valueText(24f)
                   tvTemp = valueText(24f)
                   tvBatt = valueText(24f)
+                  tvRange = valueText(28f)
+                  tvAlert = TextView(this).apply { textSize = 13f; setTextColor(0xFF9E9E9E.toInt()); text = "" }
                   tvTrip = TextView(this).apply { setTextColor(0xFFFFFFFF.toInt()); textSize = 17f }
                   tvDebug = TextView(this).apply { setTextColor(0xFF546E7A.toInt()); textSize = 11f; gravity = Gravity.CENTER }
 
@@ -422,6 +430,7 @@ jobs:
                   row3b.addView(card("TEMP. MOTOR", tvTemp), lp(0, WRAP, 1f))
                   row3b.addView(card("BATERIA", tvBatt), lp(0, WRAP, 1f))
                   root.addView(row3b)
+                  root.addView(card("AUTONOMIA ESTIMADA", tvRange).also { it.addView(tvAlert) }, lp(MATCH, WRAP))
                   root.addView(card("DESTE ABASTECIMENTO", tvTrip), lp(MATCH, WRAP))
 
                   val row4 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
@@ -652,6 +661,7 @@ jobs:
                   var shownGear = -2
                   var coolant: Int? = null
                   var batt = "--"
+                  var lowAlerted = false
 
                   while (running) {
                       if (scanReq) {
@@ -726,6 +736,16 @@ jobs:
                       val pct = fuelPct
                       lastEst = pct == null
                       lastGp = pct ?: ((tankCapacityL - usedL) / tankCapacityL * 100.0).coerceIn(0.0, 100.0)
+                      val remL = lastGp * tankCapacityL / 100.0
+                      val avgKmL = if (usedL >= 1.0 && tripKm >= 5.0) tripKm / usedL else 0.0
+                      val rangeTxt = if (avgKmL > 0) String.format(br, "≈ %.0f km", remL * avgKmL) else "--"
+                      val remTxt = String.format(br, "%.1f", remL)
+                      val low = remL <= lowFuelL
+                      if (low && !lowAlerted) {
+                          lowAlerted = true
+                          try { tone.startTone(ToneGenerator.TONE_CDMA_ALERT_CALL_GUARD, 800) } catch (_: Exception) {}
+                      }
+                      if (remL > lowFuelL + 2.0) lowAlerted = false
                       val instTxt = when {
                           rpm == null || rpm <= 0 -> "motor off"
                           speed != null && speed >= 5 && lh > 0.05 -> String.format(br, "%.1f km/L", speed / lh)
@@ -743,6 +763,14 @@ jobs:
                           tvTemp.text = coolant?.let { "$it °C" } ?: "N/D"
                           tvTemp.setTextColor(if ((coolant ?: 0) >= 105) 0xFFFF5252.toInt() else 0xFFFFFFFF.toInt())
                           tvBatt.text = batt
+                          tvRange.text = rangeTxt
+                          tvAlert.text = when {
+                              low -> "⚠ Combustível baixo: ≈ $remTxt L no tanque"
+                              avgKmL > 0 -> String.format(br, "Média usada: %.1f km/L • restam ≈ %s L", avgKmL, remTxt)
+                              else -> "Calculando a média (rode alguns km)..."
+                          }
+                          tvAlert.setTextColor(if (low) 0xFFFF5252.toInt() else 0xFF9E9E9E.toInt())
+                          tvRange.setTextColor(if (low) 0xFFFF5252.toInt() else 0xFFFFFFFF.toInt())
                           showTrip()
                           tvDebug.text = String.format(br, "rpm/kmh=%.1f ar=%s nível PID=%s",
                               ratio, src, if (fuelFails >= 3) "não suportado" else "ok")
