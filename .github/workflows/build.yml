@@ -257,6 +257,7 @@ jobs:
           import android.bluetooth.BluetoothDevice
           import android.bluetooth.BluetoothManager
           import android.bluetooth.BluetoothSocket
+          import android.content.Intent
           import android.content.SharedPreferences
           import android.content.pm.PackageManager
           import android.graphics.drawable.GradientDrawable
@@ -272,6 +273,7 @@ jobs:
           import android.widget.ScrollView
           import android.widget.TextView
           import android.widget.Toast
+          import org.json.JSONObject
           import java.util.Locale
           import java.util.UUID
           import kotlin.math.abs
@@ -299,6 +301,8 @@ jobs:
               private lateinit var tvInst: TextView
               private lateinit var tvTrip: TextView
               private lateinit var tvDebug: TextView
+              private lateinit var tvTemp: TextView
+              private lateinit var tvBatt: TextView
               private lateinit var dialSpeed: DialView
               private lateinit var dialRpm: DialView
               private lateinit var dialFuel: DialView
@@ -314,6 +318,9 @@ jobs:
               @Volatile private var lastGp = Double.NaN    // nível do tanque em % (para o marcador)
               @Volatile private var lastEst = false
               private var socket: BluetoothSocket? = null
+              private val calRatio = DoubleArray(5)        // rpm por km/h medido em cada marcha (0 = não calibrada)
+              @Volatile private var curRatio = 0.0         // relação atual suavizada
+              @Volatile private var scanReq = false
 
               override fun onCreate(savedInstanceState: Bundle?) {
                   super.onCreate(savedInstanceState)
@@ -324,6 +331,7 @@ jobs:
                   scale = prefs.getFloat("scale", 1f).toDouble()
                   ethanol = prefs.getBoolean("ethanol", false)
                   fuelLiters = prefs.getBoolean("fuelLiters", true)
+                  for (g in 0..4) calRatio[g] = prefs.getFloat("cal$g", 0f).toDouble()
                   buildUi()
               }
 
@@ -387,6 +395,8 @@ jobs:
 
                   tvGear = valueText(44f).apply { gravity = Gravity.CENTER }
                   tvInst = valueText(24f)
+                  tvTemp = valueText(24f)
+                  tvBatt = valueText(24f)
                   tvTrip = TextView(this).apply { setTextColor(0xFFFFFFFF.toInt()); textSize = 17f }
                   tvDebug = TextView(this).apply { setTextColor(0xFF546E7A.toInt()); textSize = 11f; gravity = Gravity.CENTER }
 
@@ -408,13 +418,32 @@ jobs:
                   row3.addView(card("MARCHA", tvGear), lp(0, WRAP, 1f))
                   row3.addView(card("CONSUMO ATUAL", tvInst), lp(0, WRAP, 1f))
                   root.addView(row3)
+                  val row3b = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+                  row3b.addView(card("TEMP. MOTOR", tvTemp), lp(0, WRAP, 1f))
+                  row3b.addView(card("BATERIA", tvBatt), lp(0, WRAP, 1f))
+                  root.addView(row3b)
                   root.addView(card("DESTE ABASTECIMENTO", tvTrip), lp(MATCH, WRAP))
 
                   val row4 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
                   row4.addView(btnConnect, lp(0, WRAP, 1f)); row4.addView(btnRefuel, lp(0, WRAP, 1f))
                   val row5 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
                   row5.addView(btnFuel, lp(0, WRAP, 1f)); row5.addView(btnUnit, lp(0, WRAP, 1f))
-                  root.addView(row4); root.addView(row5)
+                  val btnSave = Button(this).apply { text = "Salvar backup"; setOnClickListener { exportBackup() } }
+                  val btnRestore = Button(this).apply { text = "Restaurar backup"; setOnClickListener { importBackup() } }
+                  val row6 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+                  row6.addView(btnSave, lp(0, WRAP, 1f)); row6.addView(btnRestore, lp(0, WRAP, 1f))
+                  val btnCal = Button(this).apply { text = "Calibrar marcha"; setOnClickListener { calibrateDialog() } }
+                  root.addView(row4); root.addView(row5); root.addView(row6)
+                  val btnScan = Button(this).apply {
+                      text = "Diagnóstico (PIDs)"
+                      setOnClickListener {
+                          if (running) { scanReq = true; toast("Lendo a central do carro, aguarde...") }
+                          else toast("Conecte ao scanner primeiro")
+                      }
+                  }
+                  val row7 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+                  row7.addView(btnCal, lp(0, WRAP, 1f)); row7.addView(btnScan, lp(0, WRAP, 1f))
+                  root.addView(row7)
                   root.addView(tvDebug)
 
                   setContentView(ScrollView(this).apply { setBackgroundColor(0xFF0B0F14.toInt()); addView(root) })
@@ -467,6 +496,89 @@ jobs:
                           save(); showTrip()
                       }
                       .setNegativeButton("Cancelar", null)
+                      .show()
+              }
+
+              // ---------- Backup em arquivo (pode ser salvo direto no Google Drive) ----------
+              private val reqExport = 101
+              private val reqImport = 102
+
+              private fun exportBackup() {
+                  val i = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+                      addCategory(Intent.CATEGORY_OPENABLE)
+                      type = "application/json"
+                      putExtra(Intent.EXTRA_TITLE, "logan-monitor-backup.json")
+                  }
+                  startActivityForResult(i, reqExport)
+              }
+
+              private fun importBackup() {
+                  val i = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                      addCategory(Intent.CATEGORY_OPENABLE)
+                      type = "*/*"
+                  }
+                  startActivityForResult(i, reqImport)
+              }
+
+              override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+                  super.onActivityResult(requestCode, resultCode, data)
+                  val uri = data?.data
+                  if (resultCode != RESULT_OK || uri == null) return
+                  try {
+                      if (requestCode == reqExport) {
+                          val json = JSONObject()
+                              .put("version", 1)
+                              .put("usedL", usedL)
+                              .put("tripKm", tripKm)
+                              .put("scale", scale)
+                              .put("ethanol", ethanol)
+                              .put("fuelLiters", fuelLiters)
+                              .toString(2)
+                          contentResolver.openOutputStream(uri, "wt")!!.use { it.write(json.toByteArray()) }
+                          toast("Backup salvo")
+                      } else if (requestCode == reqImport) {
+                          val text = contentResolver.openInputStream(uri)!!.use { String(it.readBytes(), Charsets.UTF_8) }
+                          val o = JSONObject(text)
+                          usedL = o.getDouble("usedL")
+                          tripKm = o.getDouble("tripKm")
+                          scale = o.getDouble("scale").coerceIn(0.5, 2.0)
+                          ethanol = o.optBoolean("ethanol", false)
+                          fuelLiters = o.optBoolean("fuelLiters", true)
+                          prefs.edit().putBoolean("ethanol", ethanol).putBoolean("fuelLiters", fuelLiters).apply()
+                          save(); updateButtons(); showTrip(); refreshFuel()
+                          toast("Backup restaurado")
+                      }
+                  } catch (e: Exception) {
+                      toast("Erro no backup: ${e.message}")
+                  }
+              }
+
+              private fun defaultRef(g: Int) = gearRatios[g] * finalDrive * 1000.0 / (60.0 * tireCircM)
+
+              /** rpm por km/h esperado em cada marcha: usa a calibração; sem ela, escala as demais pela(s) calibrada(s). */
+              private fun refFor(g: Int): Double {
+                  if (calRatio[g] > 0) return calRatio[g]
+                  val ks = (0..4).filter { calRatio[it] > 0 }.map { calRatio[it] / defaultRef(it) }
+                  val k = if (ks.isEmpty()) 1.0 else ks.average()
+                  return defaultRef(g) * k
+              }
+
+              private fun calibrateDialog() {
+                  val r = curRatio
+                  if (r <= 0.0) {
+                      toast("Ande a mais de 10 km/h, com a embreagem solta, em velocidade constante, e tente de novo")
+                      return
+                  }
+                  val items = arrayOf("Estou na 1ª", "Estou na 2ª", "Estou na 3ª", "Estou na 4ª", "Estou na 5ª", "Apagar calibração")
+                  AlertDialog.Builder(this)
+                      .setTitle(String.format(br, "Calibrar (%.1f rpm por km/h)", r))
+                      .setItems(items) { _, i ->
+                          if (i < 5) calRatio[i] = r else for (g in 0..4) calRatio[g] = 0.0
+                          val e = prefs.edit()
+                          for (g in 0..4) e.putFloat("cal$g", calRatio[g].toFloat())
+                          e.apply()
+                          toast(if (i < 5) "${i + 1}ª marcha calibrada" else "Calibração apagada")
+                      }
                       .show()
               }
 
@@ -534,8 +646,22 @@ jobs:
                   var fuelPct: Double? = null
                   var last = System.currentTimeMillis()
                   var n = 0
+                  var smooth = 0.0
+                  var candGear = -2
+                  var candCount = 0
+                  var shownGear = -2
+                  var coolant: Int? = null
+                  var batt = "--"
 
                   while (running) {
+                      if (scanReq) {
+                          scanReq = false
+                          val txt = scanPids(elm)
+                          runOnUiThread {
+                              AlertDialog.Builder(this).setTitle("PIDs suportados")
+                                  .setMessage(txt).setPositiveButton("OK", null).show()
+                          }
+                      }
                       val speed = elm.query("010D", 1)?.get(0)?.toDouble()
                       val rpm = elm.query("010C", 2)?.let { (it[0] * 256 + it[1]) / 4.0 }
 
@@ -572,17 +698,29 @@ jobs:
                           if (fuelPct == null) fuelFails++ else fuelFails = 0
                       }
 
-                      var gear = "–"
                       var ratio = 0.0
-                      if (speed != null && rpm != null && speed >= 6 && rpm > 700) {
-                          ratio = rpm / speed
+                      if (speed != null && rpm != null && speed >= 8 && rpm > 700) {
+                          val raw = rpm / speed
+                          smooth = if (smooth == 0.0) raw else smooth * 0.6 + raw * 0.4
+                          ratio = smooth
+                          curRatio = smooth
                           var best = -1; var err = 1.0
                           for (g in gearRatios.indices) {
-                              val ref = gearRatios[g] * finalDrive * 1000.0 / (60.0 * tireCircM)
-                              val e = abs(ratio - ref) / ref
+                              val ref = refFor(g)
+                              val e = abs(smooth - ref) / ref
                               if (e < err) { err = e; best = g }
                           }
-                          gear = if (best >= 0 && err < 0.12) "${best + 1}ª" else "?"
+                          val cand = if (best >= 0 && err < 0.15) best else -1
+                          if (cand == candGear) candCount++ else { candGear = cand; candCount = 1 }
+                          if (candCount >= 3) shownGear = cand
+                      } else {
+                          smooth = 0.0; curRatio = 0.0; candGear = -2; candCount = 0; shownGear = -2
+                      }
+                      val gear = when (shownGear) { -2 -> "–"; -1 -> "?"; else -> "${shownGear + 1}ª" }
+
+                      if (n % 10 == 5) {
+                          coolant = elm.query("0105", 1)?.get(0)?.minus(40)
+                          batt = elm.send("ATRV", 1500).ifBlank { "--" }
                       }
 
                       val pct = fuelPct
@@ -602,6 +740,9 @@ jobs:
                           refreshFuel()
                           tvGear.text = gear
                           tvInst.text = instTxt
+                          tvTemp.text = coolant?.let { "$it °C" } ?: "N/D"
+                          tvTemp.setTextColor(if ((coolant ?: 0) >= 105) 0xFFFF5252.toInt() else 0xFFFFFFFF.toInt())
+                          tvBatt.text = batt
                           showTrip()
                           tvDebug.text = String.format(br, "rpm/kmh=%.1f ar=%s nível PID=%s",
                               ratio, src, if (fuelFails >= 3) "não suportado" else "ok")
@@ -609,6 +750,29 @@ jobs:
                       if (n % 10 == 0) save()
                       n++
                   }
+              }
+
+              /** Lê quais PIDs do modo 01 a central responde. */
+              private fun scanPids(elm: Elm327): String {
+                  val sup = mutableListOf<Int>()
+                  var base = 0
+                  while (base <= 0x60) {
+                      val b = elm.query(String.format("01%02X", base), 4, 5000) ?: break
+                      val mask = (b[0].toLong() shl 24) or (b[1].toLong() shl 16) or (b[2].toLong() shl 8) or b[3].toLong()
+                      for (i in 0 until 32) if (((mask shr (31 - i)) and 1L) == 1L) sup.add(base + i + 1)
+                      if ((mask and 1L) == 0L) break
+                      base += 0x20
+                  }
+                  if (sup.isEmpty()) return "Nenhuma resposta. Ignição ligada e scanner conectado?"
+                  fun has(p: Int) = if (p in sup) "sim" else "não"
+                  return "Temperatura do motor (05): ${has(0x05)}\n" +
+                          "Nível de combustível (2F): ${has(0x2F)}\n" +
+                          "Velocidade (0D): ${has(0x0D)}\n" +
+                          "RPM (0C): ${has(0x0C)}\n" +
+                          "Fluxo de ar MAF (10): ${has(0x10)}\n" +
+                          "Pressão do coletor MAP (0B): ${has(0x0B)}\n" +
+                          "Consumo direto (5E): ${has(0x5E)}\n\n" +
+                          "Todos os PIDs: " + sup.joinToString(" ") { String.format("%02X", it) }
               }
 
               private fun showTrip() {
